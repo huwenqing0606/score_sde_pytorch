@@ -16,10 +16,12 @@
 # pylint: skip-file
 """Training and evaluation for score-based generative models. """
 
+import csv
 import gc
 import io
 import os
 import time
+from uuid import uuid4
 
 import numpy as np
 import tensorflow as tf
@@ -37,11 +39,42 @@ import likelihood
 import sde_lib
 from absl import flags
 import torch
-from torch.utils import tensorboard
 from torchvision.utils import make_grid, save_image
 from utils import save_checkpoint, restore_checkpoint
+from profiling.session import region, iteration, training_done, pause_step_progress
 
 FLAGS = flags.FLAGS
+
+
+def _prepare_loss_csv(workdir, initial_step):
+  """Keep complete loss records from before the first step of this run."""
+  path = os.path.join(workdir, 'loss.csv')
+  gfile = tf.io.gfile
+  rows = []
+  if initial_step > 0 and gfile.exists(path):
+    with gfile.GFile(path, 'r') as existing:
+      # An interrupted write can leave a partial final row.
+      reader = csv.reader(line for line in existing if line.endswith('\n'))
+      next(reader, None)
+      rows = [row for row in reader if len(row) == 3 and int(row[0]) < initial_step]
+
+  temporary = f'{path}.{uuid4().hex}.tmp'
+  try:
+    with gfile.GFile(temporary, 'w') as output:
+      writer = csv.writer(output, lineterminator='\n')
+      writer.writerow(('step', 'split', 'loss'))
+      writer.writerows(rows)
+    gfile.rename(temporary, path, overwrite=True)
+  finally:
+    if gfile.exists(temporary):
+      gfile.remove(temporary)
+  return path
+
+
+def _append_loss(path, step, split, loss):
+  # Closing the file after each logged step makes the row available immediately.
+  with tf.io.gfile.GFile(path, 'a') as output:
+    csv.writer(output, lineterminator='\n').writerow((step, split, loss))
 
 
 def train(config, workdir):
@@ -49,19 +82,16 @@ def train(config, workdir):
 
   Args:
     config: Configuration to use.
-    workdir: Working directory for checkpoints and TF summaries. If this
+    workdir: Working directory for checkpoints and loss records. If this
       contains checkpoint training will be resumed from the latest checkpoint.
   """
 
-  # Create directories for experimental logs
+  # Create the sample directory.
   sample_dir = os.path.join(workdir, "samples")
   tf.io.gfile.makedirs(sample_dir)
 
-  tb_dir = os.path.join(workdir, "tensorboard")
-  tf.io.gfile.makedirs(tb_dir)
-  writer = tensorboard.SummaryWriter(tb_dir)
-
   # Initialize model.
+  logging.info('Initializing training model and optimizer on %s', config.device)
   score_model = mutils.create_model(config)
   ema = ExponentialMovingAverage(score_model.parameters(), decay=config.model.ema_rate)
   optimizer = losses.get_optimizer(config, score_model.parameters())
@@ -74,10 +104,13 @@ def train(config, workdir):
   tf.io.gfile.makedirs(checkpoint_dir)
   tf.io.gfile.makedirs(os.path.dirname(checkpoint_meta_dir))
   # Resume training when intermediate checkpoints are detected
+  logging.info('Checking for a training checkpoint at %s', checkpoint_meta_dir)
   state = restore_checkpoint(checkpoint_meta_dir, state, config.device)
   initial_step = int(state['step'])
 
   # Build data iterators
+  logging.info('Preparing training and validation datasets (batch size %d)',
+               config.training.batch_size)
   train_ds, eval_ds, _ = datasets.get_dataset(config,
                                               uniform_dequantization=config.data.uniform_dequantization)
   train_iter = iter(train_ds)  # pytype: disable=wrong-arg-types
@@ -118,58 +151,80 @@ def train(config, workdir):
     sampling_fn = sampling.get_sampling_fn(config, sde, sampling_shape, inverse_scaler, sampling_eps)
 
   num_train_steps = config.training.n_iters
+  loss_path = _prepare_loss_csv(workdir, initial_step)
 
   # In case there are multiple hosts (e.g., TPU pods), only log to host 0
   logging.info("Starting training loop at step %d." % (initial_step,))
 
   for step in range(initial_step, num_train_steps + 1):
-    # Convert data to JAX arrays and normalize them. Use ._numpy() to avoid copy.
-    batch = torch.from_numpy(next(train_iter)['image']._numpy()).to(config.device).float()
-    batch = batch.permute(0, 3, 1, 2)
-    batch = scaler(batch)
-    # Execute one training step
-    loss = train_step_fn(state, batch)
-    if step % config.training.log_freq == 0:
-      logging.info("step: %d, training_loss: %.5e" % (step, loss.item()))
-      writer.add_scalar("training_loss", loss, step)
+    with iteration('train', step):
+      with region('T1/data_wait'):
+        images = next(train_iter)['image']
+      with region('T1/framework_bridge'):
+        batch = torch.from_numpy(images._numpy())
+      with region('T1/h2d'):
+        batch = batch.to(config.device)
+      with region('T1/preprocess'):
+        batch = batch.float()
+        batch = batch.permute(0, 3, 1, 2)
+        batch = scaler(batch)
+      # Execute one training step
+      loss = train_step_fn(state, batch)
+      if step % config.training.log_freq == 0:
+        with region('aux/logging'):
+          pause_step_progress()
+          loss_value = loss.item()
+          logging.info('step: %d, training_loss: %.5e', step, loss_value)
+          _append_loss(loss_path, step, 'train', loss_value)
 
-    # Save a temporary checkpoint to resume training after pre-emption periodically
-    if step != 0 and step % config.training.snapshot_freq_for_preemption == 0:
-      save_checkpoint(checkpoint_meta_dir, state)
+      # Save a temporary checkpoint to resume training after pre-emption periodically
+      if step != 0 and step % config.training.snapshot_freq_for_preemption == 0:
+        with region('aux/checkpoint_meta'):
+          save_checkpoint(checkpoint_meta_dir, state)
 
-    # Report the loss on an evaluation dataset periodically
-    if step % config.training.eval_freq == 0:
-      eval_batch = torch.from_numpy(next(eval_iter)['image']._numpy()).to(config.device).float()
-      eval_batch = eval_batch.permute(0, 3, 1, 2)
-      eval_batch = scaler(eval_batch)
-      eval_loss = eval_step_fn(state, eval_batch)
-      logging.info("step: %d, eval_loss: %.5e" % (step, eval_loss.item()))
-      writer.add_scalar("eval_loss", eval_loss.item(), step)
+      # Report the loss on an evaluation dataset periodically
+      if step % config.training.eval_freq == 0:
+        with region('aux/evaluation'):
+          pause_step_progress()
+          logging.info('Running validation at training step %d', step)
+          eval_batch = torch.from_numpy(next(eval_iter)['image']._numpy()).to(config.device).float()
+          eval_batch = eval_batch.permute(0, 3, 1, 2)
+          eval_batch = scaler(eval_batch)
+          eval_loss = eval_step_fn(state, eval_batch).item()
+          logging.info('step: %d, eval_loss: %.5e', step, eval_loss)
+          _append_loss(loss_path, step, 'eval', eval_loss)
 
-    # Save a checkpoint periodically and generate samples if needed
-    if step != 0 and step % config.training.snapshot_freq == 0 or step == num_train_steps:
-      # Save the checkpoint.
-      save_step = step // config.training.snapshot_freq
-      save_checkpoint(os.path.join(checkpoint_dir, f'checkpoint_{save_step}.pth'), state)
+      # Save a checkpoint periodically and generate samples if needed
+      if step != 0 and step % config.training.snapshot_freq == 0 or step == num_train_steps:
+        with region('aux/checkpoint'):
+          # Save the checkpoint.
+          save_step = step // config.training.snapshot_freq
+          save_checkpoint(os.path.join(checkpoint_dir, f'checkpoint_{save_step}.pth'), state)
 
-      # Generate and save samples
-      if config.training.snapshot_sampling:
-        ema.store(score_model.parameters())
-        ema.copy_to(score_model.parameters())
-        sample, n = sampling_fn(score_model)
-        ema.restore(score_model.parameters())
-        this_sample_dir = os.path.join(sample_dir, "iter_{}".format(step))
-        tf.io.gfile.makedirs(this_sample_dir)
-        nrow = int(np.sqrt(sample.shape[0]))
-        image_grid = make_grid(sample, nrow, padding=2)
-        sample = np.clip(sample.permute(0, 2, 3, 1).cpu().numpy() * 255, 0, 255).astype(np.uint8)
-        with tf.io.gfile.GFile(
-            os.path.join(this_sample_dir, "sample.np"), "wb") as fout:
-          np.save(fout, sample)
+        # Generate and save samples
+        if config.training.snapshot_sampling:
+          with region('aux/snapshot_sampling'):
+            pause_step_progress()
+            logging.info('Generating snapshot samples at training step %d', step)
+            ema.store(score_model.parameters())
+            ema.copy_to(score_model.parameters())
+            sample, n = sampling_fn(score_model)
+            ema.restore(score_model.parameters())
+            this_sample_dir = os.path.join(sample_dir, "iter_{}".format(step))
+            tf.io.gfile.makedirs(this_sample_dir)
+            nrow = int(np.sqrt(sample.shape[0]))
+            image_grid = make_grid(sample, nrow, padding=2)
+            sample = np.clip(sample.permute(0, 2, 3, 1).cpu().numpy() * 255, 0, 255).astype(np.uint8)
+            with tf.io.gfile.GFile(
+                os.path.join(this_sample_dir, "sample.np"), "wb") as fout:
+              np.save(fout, sample)
 
-        with tf.io.gfile.GFile(
-            os.path.join(this_sample_dir, "sample.png"), "wb") as fout:
-          save_image(image_grid, fout)
+            with tf.io.gfile.GFile(
+                os.path.join(this_sample_dir, "sample.png"), "wb") as fout:
+              save_image(image_grid, fout)
+    if training_done():
+      break
+
 
 
 def evaluate(config,

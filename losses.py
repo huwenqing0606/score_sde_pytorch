@@ -19,6 +19,7 @@
 import torch
 import torch.optim as optim
 import numpy as np
+from profiling.session import region
 from models import utils as mutils
 from sde_lib import VESDE, VPSDE
 
@@ -43,11 +44,14 @@ def optimization_manager(config):
                   grad_clip=config.optim.grad_clip):
     """Optimizes with warmup and gradient clipping (disabled if negative)."""
     if warmup > 0:
-      for g in optimizer.param_groups:
-        g['lr'] = lr * np.minimum(step / warmup, 1.0)
+      with region('T5/lr_schedule'):
+        for g in optimizer.param_groups:
+          g['lr'] = lr * np.minimum(step / warmup, 1.0)
     if grad_clip >= 0:
-      torch.nn.utils.clip_grad_norm_(params, max_norm=grad_clip)
-    optimizer.step()
+      with region('T5/grad_clip'):
+        torch.nn.utils.clip_grad_norm_(params, max_norm=grad_clip)
+    with region('T5/adam'):
+      optimizer.step()
 
   return optimize_fn
 
@@ -81,21 +85,24 @@ def get_sde_loss_fn(sde, train, reduce_mean=True, continuous=True, likelihood_we
       loss: A scalar that represents the average loss value across the mini-batch.
     """
     score_fn = mutils.get_score_fn(sde, model, train=train, continuous=continuous)
-    t = torch.rand(batch.shape[0], device=batch.device) * (sde.T - eps) + eps
-    z = torch.randn_like(batch)
-    mean, std = sde.marginal_prob(batch, t)
-    perturbed_data = mean + std[:, None, None, None] * z
-    score = score_fn(perturbed_data, t)
+    with region('T1/perturb'):
+      t = torch.rand(batch.shape[0], device=batch.device) * (sde.T - eps) + eps
+      z = torch.randn_like(batch)
+      mean, std = sde.marginal_prob(batch, t)
+      perturbed_data = mean + std[:, None, None, None] * z
+    with region('T2/score'):
+      score = score_fn(perturbed_data, t)
 
-    if not likelihood_weighting:
-      losses = torch.square(score * std[:, None, None, None] + z)
-      losses = reduce_op(losses.reshape(losses.shape[0], -1), dim=-1)
-    else:
-      g2 = sde.sde(torch.zeros_like(batch), t)[1] ** 2
-      losses = torch.square(score + z / std[:, None, None, None])
-      losses = reduce_op(losses.reshape(losses.shape[0], -1), dim=-1) * g2
+    with region('T3/loss'):
+      if not likelihood_weighting:
+        losses = torch.square(score * std[:, None, None, None] + z)
+        losses = reduce_op(losses.reshape(losses.shape[0], -1), dim=-1)
+      else:
+        g2 = sde.sde(torch.zeros_like(batch), t)[1] ** 2
+        losses = torch.square(score + z / std[:, None, None, None])
+        losses = reduce_op(losses.reshape(losses.shape[0], -1), dim=-1) * g2
 
-    loss = torch.mean(losses)
+      loss = torch.mean(losses)
     return loss
 
   return loss_fn
@@ -191,12 +198,15 @@ def get_step_fn(sde, train, optimize_fn=None, reduce_mean=False, continuous=True
     model = state['model']
     if train:
       optimizer = state['optimizer']
-      optimizer.zero_grad()
+      with region('train/zero_grad'):
+        optimizer.zero_grad()
       loss = loss_fn(model, batch)
-      loss.backward()
+      with region('T4/backward'):
+        loss.backward()
       optimize_fn(optimizer, model.parameters(), step=state['step'])
       state['step'] += 1
-      state['ema'].update(model.parameters())
+      with region('T5/ema'):
+        state['ema'].update(model.parameters())
     else:
       with torch.no_grad():
         ema = state['ema']

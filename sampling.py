@@ -17,6 +17,7 @@
 # pytype: skip-file
 """Various sampling methods."""
 import functools
+from profiling.session import region, iteration, phase
 
 import torch
 import numpy as np
@@ -180,10 +181,12 @@ class EulerMaruyamaPredictor(Predictor):
 
   def update_fn(self, x, t):
     dt = -1. / self.rsde.N
-    z = torch.randn_like(x)
+    with region('G3/rng'):
+      z = torch.randn_like(x)
     drift, diffusion = self.rsde.sde(x, t)
-    x_mean = x + drift * dt
-    x = x_mean + diffusion[:, None, None, None] * np.sqrt(-dt) * z
+    with region('G3/state_update'):
+      x_mean = x + drift * dt
+      x = x_mean + diffusion[:, None, None, None] * np.sqrt(-dt) * z
     return x, x_mean
 
 
@@ -332,23 +335,25 @@ class NoneCorrector(Corrector):
 
 def shared_predictor_update_fn(x, t, sde, model, predictor, probability_flow, continuous):
   """A wrapper that configures and returns the update function of predictors."""
-  score_fn = mutils.get_score_fn(sde, model, train=False, continuous=continuous)
-  if predictor is None:
-    # Corrector-only sampler
-    predictor_obj = NonePredictor(sde, score_fn, probability_flow)
-  else:
-    predictor_obj = predictor(sde, score_fn, probability_flow)
+  with region('loop/predictor_setup'):
+    score_fn = mutils.get_score_fn(sde, model, train=False, continuous=continuous)
+    if predictor is None:
+      # Corrector-only sampler
+      predictor_obj = NonePredictor(sde, score_fn, probability_flow)
+    else:
+      predictor_obj = predictor(sde, score_fn, probability_flow)
   return predictor_obj.update_fn(x, t)
 
 
 def shared_corrector_update_fn(x, t, sde, model, corrector, continuous, snr, n_steps):
   """A wrapper tha configures and returns the update function of correctors."""
-  score_fn = mutils.get_score_fn(sde, model, train=False, continuous=continuous)
-  if corrector is None:
-    # Predictor-only sampler
-    corrector_obj = NoneCorrector(sde, score_fn, snr, n_steps)
-  else:
-    corrector_obj = corrector(sde, score_fn, snr, n_steps)
+  with region('loop/corrector_setup'):
+    score_fn = mutils.get_score_fn(sde, model, train=False, continuous=continuous)
+    if corrector is None:
+      # Predictor-only sampler
+      corrector_obj = NoneCorrector(sde, score_fn, snr, n_steps)
+    else:
+      corrector_obj = corrector(sde, score_fn, snr, n_steps)
   return corrector_obj.update_fn(x, t)
 
 
@@ -397,16 +402,27 @@ def get_pc_sampler(sde, shape, predictor, corrector, inverse_scaler, snr,
     """
     with torch.no_grad():
       # Initial sample
-      x = sde.prior_sampling(shape).to(device)
-      timesteps = torch.linspace(sde.T, eps, sde.N, device=device)
+      with phase('G1/prior_cpu'):
+        x = sde.prior_sampling(shape)
+      with phase('G1/h2d'):
+        x = x.to(device)
+      with phase('G1/time_grid'):
+        timesteps = torch.linspace(sde.T, eps, sde.N, device=device)
 
       for i in range(sde.N):
-        t = timesteps[i]
-        vec_t = torch.ones(shape[0], device=t.device) * t
-        x, x_mean = corrector_update_fn(x, vec_t, model=model)
-        x, x_mean = predictor_update_fn(x, vec_t, model=model)
+        with iteration('sample', i):
+          with region('loop/time_label'):
+            t = timesteps[i]
+            vec_t = torch.ones(shape[0], device=t.device) * t
+          with region('loop/corrector'):
+            x, x_mean = corrector_update_fn(x, vec_t, model=model)
+          with region('loop/predictor'):
+            x, x_mean = predictor_update_fn(x, vec_t, model=model)
 
-      return inverse_scaler(x_mean if denoise else x), sde.N * (n_steps + 1)
+      with phase('G4/postprocess'):
+        result = inverse_scaler(x_mean if denoise else x)
+      # Preserve the legacy return value; the profiling runner counts real calls.
+      return result, sde.N * (n_steps + 1)
 
   return pc_sampler
 

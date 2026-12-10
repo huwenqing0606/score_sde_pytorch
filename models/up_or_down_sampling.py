@@ -7,7 +7,13 @@ import torch.nn as nn
 import torch
 import torch.nn.functional as F
 import numpy as np
-from op import upfirdn2d
+
+
+def upfirdn2d(*args, **kwargs):
+  # FIR-disabled models use only native PyTorch resize operations. Avoid
+  # compiling optional CUDA extensions merely by importing those models.
+  from op import upfirdn2d as apply_upfirdn2d
+  return apply_upfirdn2d(*args, **kwargs)
 
 
 # Function ported from StyleGAN2

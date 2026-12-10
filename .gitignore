@@ -2,7 +2,7 @@
 *.pyc
 
 # Byte-compiled
-_pycache__/
+__pycache__/
 .cache/
 .idea/
 
@@ -22,3 +22,7 @@ dist/
 
 # venv
 venv
+venv-gpu
+
+# Generated profiling measurements and figures.
+/profiling/outputs/
