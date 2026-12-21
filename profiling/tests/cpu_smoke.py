@@ -6,11 +6,11 @@ import argparse
 
 import torch
 
-from . import smoke_output
-from .test_profiling import TinyScore, sampler, training_state, train_steps
-from ..sample import measure_sample
-from ..session import ProfileSession
-from ..plot import render_comparison
+from profiling.plot import render_comparison
+from profiling.sample import measure_sample
+from profiling.session import ProfileSession
+from profiling.tests import smoke_output
+from profiling.tests.test_profiling import TinyScore, sampler, training_state, train_steps
 
 
 def main():

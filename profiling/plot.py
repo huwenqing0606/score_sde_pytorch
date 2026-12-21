@@ -12,9 +12,9 @@ from pathlib import Path
 
 import numpy as np
 
-from . import default_output_dir, write_csv
-from .stages import stage_rows
-from .trace import iter_trace_events
+from profiling import default_output_dir, write_csv
+from profiling.stages import stage_rows
+from profiling.trace import iter_trace_events
 
 try:
   import matplotlib

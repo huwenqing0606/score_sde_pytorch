@@ -15,17 +15,18 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import numpy as np
-
 import torch
+
 import losses
 import sampling
 import sde_lib
 from models.ema import ExponentialMovingAverage
+from profiling.sample import load_ema, measure_sample
+from profiling.session import (ProfileSession, iteration, pause_step_progress, region,
+                               training_done)
+from profiling.stages import stage_rows
+from profiling.trace import iter_trace_events
 from utils import restore_checkpoint, save_checkpoint
-from ..sample import load_ema, measure_sample
-from ..session import ProfileSession, iteration, region, training_done, pause_step_progress
-from ..stages import stage_rows
-from ..trace import iter_trace_events
 
 
 def trace_span(category, name, start, duration, tid=1, correlation=None):
@@ -356,7 +357,7 @@ class ProfilingTests(unittest.TestCase):
         env['save_checkpoint'].assert_not_called()
 
   def test_figures_html_and_comparison_from_real_cpu_measurements(self):
-    from ..plot import render_run, render_comparison
+    from profiling.plot import render_run, render_comparison
     from PIL import Image
     with tempfile.TemporaryDirectory() as root:
       paths = []

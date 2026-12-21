@@ -13,9 +13,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from profiling import default_output_dir
+from profiling.session import ProfileSession, TerminalProgress, phase, synchronize
 from utils import load_checkpoint
-from . import default_output_dir
-from .session import ProfileSession, TerminalProgress, phase, synchronize
 
 
 _LOG = logging.getLogger(__name__)
@@ -208,7 +208,7 @@ def main():
   if session is not None:
     session.write_report(plots=not args.no_plots)
   elif not args.no_plots:
-    from .plot import render_run
+    from profiling.plot import render_run
     render_run(output)
   print(json.dumps(metrics, indent=2))
   print('Artifacts:', output.resolve())

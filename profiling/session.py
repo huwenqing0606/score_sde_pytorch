@@ -14,9 +14,9 @@ from pathlib import Path
 
 import torch
 
-from . import check_training_output, write_csv
-from .stages import stage_rows
-from .trace import iter_trace_events
+from profiling import check_training_output, write_csv
+from profiling.stages import stage_rows
+from profiling.trace import iter_trace_events
 
 
 _SESSION = None
@@ -263,7 +263,7 @@ class ProfileSession:
     """Render the report, then write the operator table if requested."""
     try:
       if plots:
-        from .plot import render_run
+        from profiling.plot import render_run
         render_run(self.output)
       if self.operators and self.profiler is not None:
         _LOG.info('Writing the optional operator summary')

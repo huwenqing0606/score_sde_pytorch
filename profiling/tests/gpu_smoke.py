@@ -9,10 +9,11 @@ import logging
 import torch
 import tensorflow as tf
 import tensorflow_datasets as tfds
+
 import run_lib
 from configs.vp.cifar10_ddpmpp_continuous import get_config
-from . import smoke_output
-from ..session import ProfileSession
+from profiling.session import ProfileSession
+from profiling.tests import smoke_output
 
 
 def main():
