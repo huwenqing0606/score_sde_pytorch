@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from utils import load_checkpoint
 from . import default_output_dir
 from .session import ProfileSession, TerminalProgress, phase, synchronize
 
@@ -29,7 +30,7 @@ def load_config(filename):
 
 def load_ema(model, checkpoint):
   # Load optimizer data on CPU only and discard it; no optimizer is constructed.
-  state = torch.load(checkpoint, map_location="cpu")
+  state = load_checkpoint(checkpoint, map_location="cpu")
   model.load_state_dict(state['model'], strict=True)
   parameters = [p for p in model.parameters() if p.requires_grad]
   shadows = state['ema']['shadow_params']

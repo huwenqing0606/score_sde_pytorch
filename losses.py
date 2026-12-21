@@ -18,7 +18,6 @@
 
 import torch
 import torch.optim as optim
-import numpy as np
 from profiling.session import region
 from models import utils as mutils
 from sde_lib import VESDE, VPSDE
@@ -46,7 +45,7 @@ def optimization_manager(config):
     if warmup > 0:
       with region('T5/lr_schedule'):
         for g in optimizer.param_groups:
-          g['lr'] = lr * np.minimum(step / warmup, 1.0)
+          g['lr'] = lr * min(step / warmup, 1.0)
     if grad_clip >= 0:
       with region('T5/grad_clip'):
         torch.nn.utils.clip_grad_norm_(params, max_norm=grad_clip)

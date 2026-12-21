@@ -5,6 +5,7 @@ import io
 import json
 import logging
 import os
+import pickle
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -20,7 +21,8 @@ import losses
 import sampling
 import sde_lib
 from models.ema import ExponentialMovingAverage
-from ..sample import measure_sample
+from utils import restore_checkpoint, save_checkpoint
+from ..sample import load_ema, measure_sample
 from ..session import ProfileSession, iteration, region, training_done, pause_step_progress
 from ..stages import stage_rows
 from ..trace import iter_trace_events
@@ -70,6 +72,47 @@ class ProfilingTests(unittest.TestCase):
   @classmethod
   def setUpClass(cls):
     torch.set_num_threads(1)
+
+  def test_checkpoint_resume_and_ema_with_current_and_legacy_learning_rates(self):
+    for legacy in (False, True):
+      with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as directory:
+        original = training_state()
+        train_steps(original, 2)
+        group = original['optimizer'].param_groups[0]
+        self.assertIs(type(group['lr']), float)
+        self.assertEqual(group['lr'], 5e-5)
+        path = os.path.join(directory, 'checkpoint.pth')
+        if legacy:
+          # Reproduce the NumPy scalar written by the old warmup schedule.
+          group['lr'] = np.float64(group['lr'])
+        save_checkpoint(path, original)
+        if legacy:
+          group['lr'] = float(group['lr'])
+        else:
+          torch.load(path, map_location='cpu', weights_only=True)
+
+        restored = restore_checkpoint(path, training_state(), 'cpu')
+        self.assertEqual(restored['step'], original['step'])
+        self.assertIs(type(restored['optimizer'].param_groups[0]['lr']), float)
+        for key in ('model', 'optimizer', 'ema'):
+          torch.testing.assert_close(restored[key].state_dict(), original[key].state_dict(),
+                                     rtol=0, atol=0)
+        model = TinyScore()
+        self.assertEqual(load_ema(model, path), original['step'])
+        for parameter, shadow in zip(model.parameters(), original['ema'].shadow_params):
+          torch.testing.assert_close(parameter, shadow, rtol=0, atol=0)
+
+        save_checkpoint(path, restored)
+        torch.load(path, map_location='cpu', weights_only=True)
+        train_steps(restored, 1)
+        self.assertEqual(restored['step'], 3)
+
+  def test_checkpoint_rejects_unrelated_pickle_globals(self):
+    with tempfile.TemporaryDirectory() as directory:
+      path = os.path.join(directory, 'checkpoint.pth')
+      torch.save({'unexpected': SimpleNamespace()}, path)
+      with self.assertRaises(pickle.UnpicklingError):
+        load_ema(TinyScore(), path)
 
   def test_training_trace_preserves_loss_weights_optimizer_and_ema(self):
     original = training_state()
