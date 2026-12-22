@@ -19,6 +19,7 @@
 import torch
 import sde_lib
 import numpy as np
+from profiling.session import region
 
 
 _MODELS = {}
@@ -116,11 +117,12 @@ def get_model_fn(model, train=False):
     Returns:
       A tuple of (model output, new mutable states)
     """
-    if not train:
-      model.eval()
-      return model(x, labels)
-    else:
-      model.train()
+    with region('model/set_mode'):
+      if not train:
+        model.eval()
+      else:
+        model.train()
+    with region('model/call'):
       return model(x, labels)
 
   return model_fn
@@ -147,16 +149,19 @@ def get_score_fn(sde, model, train=False, continuous=False):
         # For VP-trained models, t=0 corresponds to the lowest noise level
         # The maximum value of time embedding is assumed to 999 for
         # continuously-trained models.
-        labels = t * 999
+        with region('score/time_label'):
+          labels = t * 999
         score = model_fn(x, labels)
-        std = sde.marginal_prob(torch.zeros_like(x), t)[1]
+        with region('score/std'):
+          std = sde.marginal_prob(torch.zeros_like(x), t)[1]
       else:
         # For VP-trained models, t=0 corresponds to the lowest noise level
         labels = t * (sde.N - 1)
         score = model_fn(x, labels)
         std = sde.sqrt_1m_alphas_cumprod.to(labels.device)[labels.long()]
 
-      score = -score / std[:, None, None, None]
+      with region('score/normalize'):
+        score = -score / std[:, None, None, None]
       return score
 
   elif isinstance(sde, sde_lib.VESDE):
