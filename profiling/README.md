@@ -108,6 +108,8 @@ The terminal shows progress through the baseline, trace warmup, measurement wind
 
 Open `report.html` in the run directory. Figures are available as PNG and PDF files under `figures/`.
 
+In a measurement window, `steps.csv` keeps every attempted step. A failed step has `completed=False` and makes the run incomplete. In `summary.json`, `measured_steps` counts successful steps. Average time per step and training throughput use that count and the full elapsed time, including time spent on failed attempts. Both metrics are `null` if no step completed.
+
 - `stages` shows elapsed CPU time and attributed CUDA kernel time in separate panels.
 - `steps` shows per-step host elapsed time and the sum of actual CUDA kernel durations. A detail panel zooms in when large spikes obscure smaller fluctuations. `steps.csv` retains both `cuda_kernel_ms` and `cuda_stream_ms`. Replotting a saved CUDA trace can fill in `cuda_kernel_ms` for older runs.
 - `timeline` shows the first 50 ms of captured CPU and CUDA activity by default.

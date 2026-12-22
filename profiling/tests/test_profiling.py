@@ -195,14 +195,55 @@ class ProfilingTests(unittest.TestCase):
         with ProfileSession(directory, 'train', 'cpu'):
           pass
 
+  def test_caught_step_failure_does_not_count_towards_throughput(self):
+    with tempfile.TemporaryDirectory() as directory:
+      with ProfileSession(directory, 'train', 'cpu', mode='baseline', warmup=0, active=3,
+                          metadata={'batch_size': 4}):
+        with iteration('train', 0):
+          pass
+        with self.assertRaisesRegex(RuntimeError, 'caught'):
+          with iteration('train', 1):
+            raise RuntimeError('caught')
+        with iteration('train', 2):
+          pass
+        self.assertTrue(training_done())
+
+      with (Path(directory) / 'steps.csv').open(newline='') as file:
+        self.assertEqual([row['completed'] for row in csv.DictReader(file)],
+                         ['True', 'False', 'True'])
+      summary = json.loads((Path(directory) / 'summary.json').read_text())
+      self.assertFalse(summary['complete'])
+      self.assertEqual(summary['measured_steps'], 2)
+      self.assertAlmostEqual(summary['ms_per_iteration'], summary['window_wall_ms'] / 2)
+      self.assertAlmostEqual(summary['samples_per_second'], 8 * 1000 / summary['window_wall_ms'])
+
+  def test_caught_sampling_failure_has_no_per_step_averages(self):
+    from profiling.plot import render_run
+    with tempfile.TemporaryDirectory() as directory:
+      with ProfileSession(directory, 'sample', 'cpu', warmup=0, active=1):
+        with self.assertRaisesRegex(RuntimeError, 'caught'):
+          with iteration('sample', 0), region('loop/predictor'):
+            raise RuntimeError('caught')
+      summary = json.loads((Path(directory) / 'summary.json').read_text())
+      self.assertFalse(summary['complete'])
+      self.assertEqual(summary['measured_steps'], 0)
+      self.assertIsNone(summary['ms_per_iteration'])
+      figures = render_run(directory)
+      self.assertIn('steps', figures)
+      self.assertNotIn('stages', figures)
+
   def test_failure_restores_global_session_and_marks_incomplete(self):
     with tempfile.TemporaryDirectory() as root:
       with self.assertRaisesRegex(RuntimeError, 'intentional'):
-        with ProfileSession(Path(root) / 'bad', 'train', 'cpu', warmup=0, active=2):
+        with ProfileSession(Path(root) / 'bad', 'train', 'cpu', warmup=0, active=2,
+                            metadata={'batch_size': 4}):
           with iteration('train', 0):
             raise RuntimeError('intentional')
       summary = json.loads((Path(root) / 'bad' / 'summary.json').read_text())
       self.assertFalse(summary['complete'])
+      self.assertEqual(summary['measured_steps'], 0)
+      self.assertIsNone(summary['ms_per_iteration'])
+      self.assertIsNone(summary['samples_per_second'])
       with ProfileSession(Path(root) / 'next', 'train', 'cpu', mode='baseline', warmup=0, active=1):
         with iteration('train', 0):
           pass

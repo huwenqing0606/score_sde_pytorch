@@ -180,12 +180,12 @@ def render_run(directory, timeline_ms=50.):
   figures.mkdir(exist_ok=True)
   names, caption = [], _caption(summary)
   stages = read_rows(directory / 'stages.csv')
-  if stages:
+  if stages and summary['measured_steps']:
     names.append(_bars(stages, 'stage',
         ['exclusive_scope_cpu_ms', 'exclusive_scope_cuda_kernel_ms'],
         ['CPU elapsed / measured iteration (nested named scopes excluded)',
          'Attributed CUDA kernel time / measured iteration (nested scopes excluded)'],
-        figures, 'stages', caption, max(1, summary['measured_steps'])))
+        figures, 'stages', caption, summary['measured_steps']))
   phases = read_rows(directory / 'phases.csv')
   if phases:
     names.append(_bars(phases, 'phase', ['cpu_elapsed_ms', 'cuda_stream_ms'],

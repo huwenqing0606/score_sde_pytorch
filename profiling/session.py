@@ -113,6 +113,7 @@ class ProfileSession:
     self.operators = operators
     self.recording = self.done = False
     self.seen = 0
+    self.completed_steps = 0
     self.steps, self.phases = [], []
     self.profiler = None
     self.started = False
@@ -173,7 +174,7 @@ class ProfileSession:
       return
     synchronize(self.device)
     self.window_ms = (time.perf_counter() - self.window_start) * 1000.
-    completed = sum(step['completed'] for step in self.steps)
+    completed = self.completed_steps
     if completed == self.active:
       self.progress.update(f'{self.kind} {self.mode}', completed, self.active)
     self.progress.close()
@@ -223,10 +224,13 @@ class ProfileSession:
       self.steps.append(dict(index=index, cpu_submit_ms=cpu_ms,
                              _events=events, completed=completed))
       self.seen += 1
+      if completed:
+        self.completed_steps += 1
+      # Failed attempts still occupy a slot in the requested measurement window.
       if len(self.steps) >= self.active:
         self._finish()
       elif completed:
-        self.progress.update(f'{self.kind} {self.mode}', len(self.steps), self.active)
+        self.progress.update(f'{self.kind} {self.mode}', self.completed_steps, self.active)
 
   @contextmanager
   def phase(self, name):
@@ -247,7 +251,7 @@ class ProfileSession:
       self._finish()
       self.progress.close()
       synchronize(self.device)
-      if exc is not None or sum(step['completed'] for step in self.steps) < self.active:
+      if exc is not None or self.completed_steps != self.active:
         _LOG.warning('%s profiling ended before completing the requested run. Exporting available data.',
                      self.kind)
       _LOG.info('Exporting %s profiling data to %s', self.kind, self.output.resolve())
@@ -305,6 +309,7 @@ class ProfileSession:
       warnings.warn('No CUDA kernel activities were captured (check CUPTI warnings). '
                     'Wall times and CUDA-event step intervals remain available; '
                     'kernel breakdown/timeline are unavailable.', RuntimeWarning)
+    completed = self.completed_steps
     summary = dict(schema_version=1, kind=self.kind, mode=self.mode,
         device=str(self.device), torch_version=str(torch.__version__),
         cuda_version=torch.version.cuda, python_version=platform.python_version(),
@@ -318,13 +323,13 @@ class ProfileSession:
         matmul_allow_tf32=torch.backends.cuda.matmul.allow_tf32,
         warmup_steps=self.warmup, requested_steps=self.active,
         step_progress_enabled=self.progress.enabled,
-        measured_steps=len(self.steps), complete=(error is None and
-            len(self.steps) == self.active), error=str(error) if error else None,
+        measured_steps=completed, complete=(error is None and completed == self.active),
+        error=str(error) if error else None,
         window_wall_ms=self.window_ms, peak_allocated_bytes=self.peak_allocated,
         peak_reserved_bytes=self.peak_reserved, metadata=self.metadata,
-        ms_per_iteration=(self.window_ms / len(self.steps) if self.steps else None),
-        samples_per_second=(len(self.steps) * self.metadata['batch_size'] * 1000. /
-            self.window_ms if self.steps and self.window_ms and
+        ms_per_iteration=(self.window_ms / completed if completed else None),
+        samples_per_second=(completed * self.metadata['batch_size'] * 1000. /
+            self.window_ms if completed and self.window_ms and
             self.kind == 'train' and 'batch_size' in self.metadata else None),
         timing_notes=["CPU elapsed includes waits; CPU and GPU times overlap.",
           "CUDA stream intervals include idle gaps, not just kernel execution.",
